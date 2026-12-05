@@ -36,6 +36,8 @@ namespace AxCrypt.Core.Test;
 [TestFixture]
 public class TestInMemoryOrFileStream
 {
+    private static readonly Encoding _windows1252 = CodePagesEncodingProvider.Instance.GetEncoding(1252)!;
+
     private MemoryStream _file = new();
 
     private bool _isFileOpened;
@@ -56,7 +58,7 @@ public class TestInMemoryOrFileStream
     [Test]
     public void SmallTextIsKeptInMemory()
     {
-        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 100 } }, OpenFile);
+        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 100 } }, _windows1252, OpenFile);
 
         stream.Write(Encoding.UTF8.GetBytes("Some text"));
 
@@ -71,7 +73,7 @@ public class TestInMemoryOrFileStream
     [TestCase("notes.xyz")]
     public void TextWithoutRecognizedExtensionIsKeptInMemory(string fileName)
     {
-        using InMemoryOrFileStream stream = new(fileName, new Dictionary<FileCategory, long> { { FileCategory.Text, 100 } }, OpenFile);
+        using InMemoryOrFileStream stream = new(fileName, new Dictionary<FileCategory, long> { { FileCategory.Text, 100 } }, _windows1252, OpenFile);
 
         stream.Write(Encoding.UTF8.GetBytes("Some text"));
 
@@ -83,13 +85,13 @@ public class TestInMemoryOrFileStream
     public void TextOverTheLimitIsWrittenCompletelyToTheFile()
     {
         byte[] text = Encoding.UTF8.GetBytes(new string('a', 10000));
-        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 5000 } }, OpenFile);
+        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 5000 } }, _windows1252, OpenFile);
 
         stream.Write(text.AsSpan(0, 3000));
         stream.Write(text.AsSpan(3000));
 
         stream.Commit();
-        Assert.That(stream.InMemoryCategory, Is.Null);
+        Assert.That(stream.InMemoryCategory, Is.EqualTo(FileCategory.None));
         Assert.That(stream.Category, Is.EqualTo(FileCategory.Text));
         Assert.That(stream.Data.IsEmpty, Is.True);
         Assert.That(_file.ToArray(), Is.EqualTo(text));
@@ -98,12 +100,12 @@ public class TestInMemoryOrFileStream
     [Test]
     public void CategoryThatIsNotRequestedIsWrittenToTheFile()
     {
-        using InMemoryOrFileStream stream = new("document.pdf", new Dictionary<FileCategory, long> { { FileCategory.Text, 100 } }, OpenFile);
+        using InMemoryOrFileStream stream = new("document.pdf", new Dictionary<FileCategory, long> { { FileCategory.Text, 100 } }, _windows1252, OpenFile);
 
         stream.Write(Encoding.ASCII.GetBytes("%PDF-1.4"));
 
         stream.Commit();
-        Assert.That(stream.InMemoryCategory, Is.Null);
+        Assert.That(stream.InMemoryCategory, Is.EqualTo(FileCategory.None));
         Assert.That(stream.Category, Is.EqualTo(FileCategory.Pdf));
         Assert.That(_file.ToArray(), Is.EqualTo(Encoding.ASCII.GetBytes("%PDF-1.4")));
     }
@@ -111,7 +113,7 @@ public class TestInMemoryOrFileStream
     [Test]
     public void WithoutCategoriesEverythingGoesDirectlyToTheFile()
     {
-        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long>(), OpenFile);
+        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long>(), _windows1252, OpenFile);
 
         stream.Write(Encoding.UTF8.GetBytes("Some"));
 
@@ -120,17 +122,18 @@ public class TestInMemoryOrFileStream
         stream.Write(Encoding.UTF8.GetBytes(" text"));
 
         stream.Commit();
-        Assert.That(stream.InMemoryCategory, Is.Null);
+        Assert.That(stream.InMemoryCategory, Is.EqualTo(FileCategory.None));
         Assert.That(_file.ToArray(), Is.EqualTo(Encoding.UTF8.GetBytes("Some text")));
     }
 
     [Test]
     public void WithoutCategoriesEmptyDataStillCreatesTheFile()
     {
-        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long>(), OpenFile);
+        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long>(), _windows1252, OpenFile);
 
         stream.Commit();
-        Assert.That(stream.InMemoryCategory, Is.Null);
+        Assert.That(stream.InMemoryCategory, Is.EqualTo(FileCategory.None));
+        Assert.That(stream.Category, Is.EqualTo(FileCategory.Other));
         Assert.That(_isFileOpened, Is.True);
         Assert.That(_file.ToArray(), Is.Empty);
     }
@@ -139,7 +142,7 @@ public class TestInMemoryOrFileStream
     public void OtherAcceptsAnything()
     {
         byte[] data = [0x00, 0xFF, 0xFE, 0x01];
-        using InMemoryOrFileStream stream = new("data.bin", new Dictionary<FileCategory, long> { { FileCategory.Text, 100 }, { FileCategory.Other, 100 } }, OpenFile);
+        using InMemoryOrFileStream stream = new("data.bin", new Dictionary<FileCategory, long> { { FileCategory.Text, 100 }, { FileCategory.Other, 100 } }, _windows1252, OpenFile);
 
         stream.Write(data);
 
@@ -157,7 +160,7 @@ public class TestInMemoryOrFileStream
     {
         Encoding encoding = Encoding.GetEncoding(encodingName);
         byte[] text = [.. encoding.Preamble, .. encoding.GetBytes("Räksmörgås – 日本語")];
-        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 1000 } }, OpenFile);
+        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 1000 } }, _windows1252, OpenFile);
 
         stream.Write(text);
 
@@ -167,35 +170,92 @@ public class TestInMemoryOrFileStream
     }
 
     [Test]
-    public void TextThatIsNotTextAfterTheSampleIsWrittenToTheFile()
+    public void AnsiTextIsKeptAsItWasWritten()
     {
-        byte[] data = [.. Encoding.UTF8.GetBytes(new string('a', 5000)), 0xFF, 0xFE, 0xFD];
-        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 10000 } }, OpenFile);
+        byte[] text = [.. Encoding.UTF8.GetBytes(new string('a', 5000)), .. _windows1252.GetBytes("Äpfel, Öl – 5 €")];
+        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 10000 } }, _windows1252, OpenFile);
 
-        stream.Write(data.AsSpan(0, 5000));
-        stream.Write(data.AsSpan(5000));
-
-        Assert.That(_isFileOpened, Is.False);
+        stream.Write(text);
 
         stream.Commit();
-        Assert.That(stream.InMemoryCategory, Is.Null);
-        Assert.That(stream.Category, Is.EqualTo(FileCategory.Other));
-        Assert.That(_file.ToArray(), Is.EqualTo(data));
+        Assert.That(stream.InMemoryCategory, Is.EqualTo(FileCategory.Text));
+        Assert.That(stream.Data.ToArray(), Is.EqualTo(text));
+        Assert.That(stream.TextEncoding!.DecodeText(stream.Data.Span), Is.EqualTo(new string('a', 5000) + "Äpfel, Öl – 5 €"));
     }
 
     [Test]
-    public void TextThatIsNotTextAfterTheSampleIsKeptInMemoryAsOtherWhenRequested()
+    public void TextIsDecodedInTheEncodingOfTheSample()
     {
-        byte[] data = [.. Encoding.UTF8.GetBytes(new string('a', 5000)), 0xFF, 0xFE, 0xFD];
-        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 10000 }, { FileCategory.Other, 10000 } }, OpenFile);
+        byte[] text = [.. Encoding.UTF8.GetBytes(new string('a', 70000)), .. _windows1252.GetBytes("Äpfel, Öl – 5 €")];
+        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 100000 } }, _windows1252, OpenFile);
 
-        stream.Write(data.AsSpan(0, 5000));
-        stream.Write(data.AsSpan(5000));
+        stream.Write(text.AsSpan(0, 70000));
+        stream.Write(text.AsSpan(70000));
 
         stream.Commit();
-        Assert.That(stream.InMemoryCategory, Is.EqualTo(FileCategory.Other));
-        Assert.That(stream.Category, Is.EqualTo(FileCategory.Other));
-        Assert.That(_isFileOpened, Is.False);
+        Assert.That(stream.InMemoryCategory, Is.EqualTo(FileCategory.Text));
+        Assert.That(stream.TextEncoding!.DecodeText(stream.Data.Span), Is.EqualTo(new string('a', 70000) + "Äpfel, Öl – 5 €"));
+    }
+
+    [Test]
+    public void WhatFollowsTheSampleDoesNotChangeTheCategory()
+    {
+        byte[] data = [.. Encoding.UTF8.GetBytes(new string('a', 70000)), 0xFF, 0x00, 0xFD];
+        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 100000 } }, _windows1252, OpenFile);
+
+        stream.Write(data.AsSpan(0, 70000));
+        stream.Write(data.AsSpan(70000));
+
+        stream.Commit();
+        Assert.That(stream.InMemoryCategory, Is.EqualTo(FileCategory.Text));
         Assert.That(stream.Data.ToArray(), Is.EqualTo(data));
+    }
+
+    [TestCase(int.MaxValue)]
+    [TestCase(4096)]
+    [TestCase(1000)]
+    public void OnlyTheFirst64KbAreTheSampleWhateverTheSizeOfTheWrites(int writeSize)
+    {
+        byte[] text = [.. Encoding.UTF8.GetBytes(new string('a', 64 * 1024)), .. _windows1252.GetBytes("Äpfel, Öl – 5 €")];
+        using InMemoryOrFileStream stream = new("notes.txt", new Dictionary<FileCategory, long> { { FileCategory.Text, 100000 } }, _windows1252, OpenFile);
+
+        for (int offset = 0; offset < text.Length; offset += writeSize)
+        {
+            stream.Write(text.AsSpan(offset, Math.Min(writeSize, text.Length - offset)));
+        }
+
+        stream.Commit();
+        Assert.That(stream.TextEncoding!.CodePage, Is.EqualTo(Encoding.UTF8.CodePage));
+        Assert.That(stream.Data.ToArray(), Is.EqualTo(text));
+    }
+
+    [TestCase("document.pdf", "%PDF-1.4")]
+    [TestCase("notes.txt", "Some text")]
+    public void ALargeWriteThatGoesToTheFileIsNotBuffered(string fileName, string start)
+    {
+        byte[] data = new byte[16 * 1024 * 1024];
+        data.AsSpan().Fill((byte)'a');
+        Encoding.ASCII.GetBytes(start).CopyTo(data, 0);
+        using InMemoryOrFileStream stream = new(fileName, new Dictionary<FileCategory, long> { { FileCategory.Text, 100000 } }, _windows1252, () => Stream.Null);
+
+        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        stream.Write(data);
+        stream.Commit();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+        Assert.That(stream.InMemoryCategory, Is.EqualTo(FileCategory.None));
+        Assert.That(allocated, Is.LessThan(1024 * 1024));
+    }
+
+    [Test]
+    public void WhatIsNotTextHasNoTextEncoding()
+    {
+        using InMemoryOrFileStream stream = new("data.bin", new Dictionary<FileCategory, long> { { FileCategory.Other, 100 } }, _windows1252, OpenFile);
+
+        stream.Write([0x00, 0xFF, 0xFE, 0x01]);
+
+        stream.Commit();
+        Assert.That(stream.Category, Is.EqualTo(FileCategory.Other));
+        Assert.That(stream.TextEncoding, Is.Null);
     }
 }

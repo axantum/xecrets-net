@@ -23,6 +23,7 @@
 
 #endregion Coypright and GPL License
 
+using System.Text;
 
 using Microsoft.Extensions.DependencyInjection;
 
@@ -44,5 +45,19 @@ public static class Extensions
         Runtime.Register();
         services.AddSingleton<ICoreServices, CoreServices>();
         return services;
+    }
+
+    /// <summary>
+    /// Decode text, leaving out a byte order mark at the start that is the preamble of the encoding, which <see
+    /// cref="Encoding.GetString(ReadOnlySpan{byte})"/> decodes as U+FEFF.
+    /// </summary>
+    /// <param name="encoding">The encoding of the text.</param>
+    /// <param name="text">The text, as it was written.</param>
+    /// <returns>The decoded text.</returns>
+    public static string DecodeText(this Encoding encoding, ReadOnlySpan<byte> text)
+    {
+        ReadOnlySpan<byte> preamble = encoding.Preamble;
+
+        return encoding.GetString(text.StartsWith(preamble) ? text[preamble.Length..] : text);
     }
 }

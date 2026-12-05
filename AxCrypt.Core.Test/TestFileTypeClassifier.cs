@@ -36,6 +36,10 @@ namespace AxCrypt.Core.Test;
 [TestFixture]
 public class TestFileTypeClassifier
 {
+    private static readonly Encoding _windows1252 = CodePagesEncodingProvider.Instance.GetEncoding(1252)!;
+
+    private static readonly Encoding _shiftJis = CodePagesEncodingProvider.Instance.GetEncoding(932)!;
+
     [TestCase("report.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")]
     [TestCase("report.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")]
     [TestCase("report.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation")]
@@ -45,7 +49,7 @@ public class TestFileTypeClassifier
     [TestCase("report.odt", "application/vnd.oasis.opendocument.text")]
     public void OfficeAndOpenDocumentExtensionsMapToTheirOwnContentType(string fileName, string expectedContentType)
     {
-        Assert.That(FileTypeClassifier.DetectContentType(fileName), Is.EqualTo(expectedContentType));
+        Assert.That(FileTypeClassifier.ContentTypeFromExtension(fileName), Is.EqualTo(expectedContentType));
     }
 
     [TestCase("clip.mp4", "video/mp4")]
@@ -60,7 +64,7 @@ public class TestFileTypeClassifier
     [TestCase("photo.jfif", "image/jpeg")]
     public void MediaExtensionsMapToTheirOwnContentType(string fileName, string expectedContentType)
     {
-        Assert.That(FileTypeClassifier.DetectContentType(fileName), Is.EqualTo(expectedContentType));
+        Assert.That(FileTypeClassifier.ContentTypeFromExtension(fileName), Is.EqualTo(expectedContentType));
     }
 
     [TestCase("utf-8")]
@@ -73,25 +77,54 @@ public class TestFileTypeClassifier
         Encoding encoding = Encoding.GetEncoding(encodingName);
         byte[] bytes = [.. encoding.Preamble, .. encoding.GetBytes("Räksmörgås – 日本語")];
 
-        Assert.That(FileTypeClassifier.LooksLikeText(bytes), Is.True);
+        Assert.That(IsText(bytes, _windows1252), Is.True);
     }
 
     [Test]
     public void Utf8WithoutByteOrderMarkLooksLikeText()
     {
-        Assert.That(FileTypeClassifier.LooksLikeText(new UTF8Encoding(false).GetBytes("Räksmörgås\0\u001b")), Is.True);
+        Assert.That(IsText(new UTF8Encoding(false).GetBytes("Räksmörgås\t\u001b\b\f\u0085"), _windows1252), Is.True);
     }
 
     [Test]
     public void EmptySampleLooksLikeText()
     {
-        Assert.That(FileTypeClassifier.LooksLikeText([]), Is.True);
+        Assert.That(IsText([], _windows1252), Is.True);
+    }
+
+    [TestCase("utf-8")]
+    [TestCase("utf-16")]
+    [TestCase("utf-16BE")]
+    public void NulWithoutByteOrderMarkIsNotText(string encodingName)
+    {
+        Assert.That(IsText(Encoding.GetEncoding(encodingName).GetBytes("Some\0text"), _windows1252), Is.False);
     }
 
     [Test]
-    public void InvalidUtf8DoesNotLookLikeText()
+    public void Windows1252WithoutByteOrderMarkLooksLikeText()
     {
-        Assert.That(FileTypeClassifier.LooksLikeText([0x41, 0xFF, 0xFE, 0xFD, 0x42]), Is.False);
+        Assert.That(IsText(_windows1252.GetBytes("Äpfel, Öl – 5 €\r\n\tÜberprüfung\f\u001b\u007f"), _windows1252), Is.True);
+    }
+
+    [TestCase(1252, new byte[] { 0x41, 0xFF, 0x81, 0x42 })]
+    [TestCase(1252, new byte[] { 0x41, 0xFF, 0x9D, 0x42 })]
+    [TestCase(1250, new byte[] { 0x41, 0xFF, 0x83, 0x42 })]
+    [TestCase(1251, new byte[] { 0x41, 0xFF, 0x98, 0x42 })]
+    public void BytesThatTheAnsiEncodingDoesNotDefineAreNotText(int codePage, byte[] sample)
+    {
+        Assert.That(IsText(sample, CodePagesEncodingProvider.Instance.GetEncoding(codePage)!), Is.False);
+    }
+
+    [Test]
+    public void ABytePairThatIsNotAnyCharacterInADoubleByteAnsiEncodingIsNotText()
+    {
+        Assert.That(IsText([0x41, 0x81, 0x20, 0x42], _shiftJis), Is.False);
+    }
+
+    [Test]
+    public void InvalidTextWithByteOrderMarkDoesNotLookLikeText()
+    {
+        Assert.That(IsText([.. Encoding.UTF8.Preamble, 0xC4, 0x70], _windows1252), Is.False);
     }
 
     [Test]
@@ -99,8 +132,134 @@ public class TestFileTypeClassifier
     {
         byte[] bytes = Encoding.UTF8.GetBytes("abc日");
 
-        Assert.That(FileTypeClassifier.LooksLikeText(bytes[..^1]), Is.True);
+        Assert.That(IsText(bytes[..^1], _windows1252), Is.True);
     }
+
+    [Test]
+    public void IncompleteDoubleByteCharacterAtTheEndIsNotAnError()
+    {
+        byte[] bytes = _shiftJis.GetBytes("テキスト");
+
+        Assert.That(IsText(bytes[..^1], _shiftJis), Is.True);
+    }
+
+    [TestCase("utf-8")]
+    [TestCase("utf-16")]
+    [TestCase("utf-16BE")]
+    [TestCase("utf-32")]
+    [TestCase("utf-32BE")]
+    public void DecodeTextUsesTheEncodingOfTheByteOrderMark(string encodingName)
+    {
+        Encoding encoding = Encoding.GetEncoding(encodingName);
+        const string text = "Räksmörgås – 日本語";
+
+        Assert.That(Decode([.. encoding.Preamble, .. encoding.GetBytes(text)], _windows1252), Is.EqualTo(text));
+    }
+
+    [Test]
+    public void DecodeTextUsesUtf8WithoutByteOrderMark()
+    {
+        const string text = "Räksmörgås – 日本語";
+
+        Assert.That(Decode(new UTF8Encoding(false).GetBytes(text), _windows1252), Is.EqualTo(text));
+    }
+
+    [TestCase(1252, "Äpfel, Öl – 5 €")]
+    [TestCase(1250, "Łódź, Gdańsk – zażółć")]
+    [TestCase(1251, "Привет, мир")]
+    [TestCase(932, "日本語のテキスト")]
+    public void TextThatIsNotUtf8WithoutByteOrderMarkIsInTheAnsiEncoding(int codePage, string text)
+    {
+        Encoding ansi = CodePagesEncodingProvider.Instance.GetEncoding(codePage)!;
+        byte[] bytes = ansi.GetBytes(text);
+
+        Assert.That(IsText(bytes, ansi), Is.True);
+        Assert.That(Decode(bytes, ansi), Is.EqualTo(text));
+    }
+
+    [Test]
+    public void Utf8WithBytesInASingleByteAnsiEncodingIsDecodedWithEachInItsOwnEncoding()
+    {
+        byte[] bytes = [.. "Räksmörgås, "u8, .. _windows1252.GetBytes("Äpfel – 5 €"), .. ", 日本語"u8];
+
+        Assert.That(IsText(bytes, _windows1252), Is.True);
+        Assert.That(Decode(bytes, _windows1252), Is.EqualTo("Räksmörgås, Äpfel – 5 €, 日本語"));
+    }
+
+    [Test]
+    public void Utf8WithABytePairInASingleByteAnsiEncodingIsDecodedWithEachInItsOwnEncoding()
+    {
+        byte[] bytes = [.. "Räksmörgås "u8, .. _windows1252.GetBytes("ä€"), .. "x"u8];
+
+        Assert.That(Decode(bytes, _windows1252), Is.EqualTo("Räksmörgås ä€x"));
+    }
+
+    [Test]
+    public void AnAnsiByteThatStartsAUtf8SequenceAtTheEndIsDecodedInTheAnsiEncoding()
+    {
+        byte[] bytes = [.. "Räksmörgås "u8, .. _windows1252.GetBytes("ä")];
+
+        Assert.That(IsText(bytes, _windows1252), Is.True);
+        Assert.That(Decode(bytes, _windows1252), Is.EqualTo("Räksmörgås ä"));
+    }
+
+    [Test]
+    public void Utf8WithAByteThatTheAnsiEncodingDoesNotDefineIsNotText()
+    {
+        Assert.That(IsText([.. "Räksmörgås "u8, 0x81], _windows1252), Is.False);
+    }
+
+    [Test]
+    public void Utf8IsNotDecodedPartlyInADoubleByteAnsiEncoding()
+    {
+        byte[] bytes = [.. "Räksmörgås "u8, .. _shiftJis.GetBytes("テキスト")];
+
+        Assert.That(Decode(bytes, _shiftJis), Is.EqualTo(_shiftJis.GetString(bytes)));
+    }
+
+    [TestCase(1252, "Äpfel, Öl – 5 €")]
+    [TestCase(1250, "Łódź, Gdańsk – zażółć")]
+    [TestCase(1251, "Привет, мир")]
+    [TestCase(932, "日本語のテキスト")]
+    public void TextAllInTheAnsiEncodingIsDetectedAsTheAnsiEncoding(int codePage, string text)
+    {
+        Encoding ansi = CodePagesEncodingProvider.Instance.GetEncoding(codePage)!;
+
+        Assert.That(FileTypeClassifier.DetectTextEncoding(ansi.GetBytes(text), ansi)!.CodePage, Is.EqualTo(codePage));
+    }
+
+    [Test]
+    public void TextAllInTheAnsiEncodingThatEndsWithWhatCouldStartAUtf8SequenceIsDetectedAsTheAnsiEncoding()
+    {
+        Assert.That(FileTypeClassifier.DetectTextEncoding(_windows1252.GetBytes("Äpfel, Öl, Räksmörgås, Bä"), _windows1252)!.CodePage, Is.EqualTo(1252));
+    }
+
+    [TestCase("Some text")]
+    [TestCase("Räksmörgås – 日本語")]
+    public void Utf8IsDetectedAsUtf8(string text)
+    {
+        Assert.That(FileTypeClassifier.DetectTextEncoding(new UTF8Encoding(false).GetBytes(text), _windows1252)!.CodePage, Is.EqualTo(Encoding.UTF8.CodePage));
+    }
+
+    [Test]
+    public void Utf8WithBytesInASingleByteAnsiEncodingIsDetectedAsUtf8()
+    {
+        byte[] bytes = [.. "Räksmörgås, "u8, .. _windows1252.GetBytes("Äpfel – 5 €"), .. ", 日本語"u8];
+
+        Assert.That(FileTypeClassifier.DetectTextEncoding(bytes, _windows1252)!.CodePage, Is.EqualTo(Encoding.UTF8.CodePage));
+    }
+
+    [Test]
+    public void WhatIsNotTextHasNoTextEncoding()
+    {
+        Assert.That(FileTypeClassifier.DetectTextEncoding([0x41, 0x00, 0x42], _windows1252), Is.Null);
+    }
+
+    private static bool IsText(ReadOnlySpan<byte> sample, Encoding ansiEncoding) => FileTypeClassifier.DetectTextEncoding(sample, ansiEncoding) != null;
+
+    // Decodes in the encoding detected for the bytes as their own sample.
+    private static string Decode(byte[] bytes, Encoding ansiEncoding) =>
+        FileTypeClassifier.DetectTextEncoding(bytes, ansiEncoding)!.DecodeText(bytes);
 
     [TestCase(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00 })]
     [TestCase(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0 })]
@@ -127,19 +286,19 @@ public class TestFileTypeClassifier
     [TestCase("photo.png", "Some text", FileCategory.Other)]
     public void ClassifyUsesTheExtensionVerifiedByTheContent(string fileName, string content, FileCategory expected)
     {
-        Assert.That(FileTypeClassifier.Classify(fileName, Encoding.ASCII.GetBytes(content)), Is.EqualTo(expected));
+        Assert.That(FileTypeClassifier.Classify(fileName, Encoding.ASCII.GetBytes(content), _windows1252), Is.EqualTo(expected));
     }
 
     [Test]
     public void ClassifyAcceptsAnyImageSignatureForAnImageExtension()
     {
-        Assert.That(FileTypeClassifier.Classify("photo.png", [0xFF, 0xD8, 0xFF, 0xE0]), Is.EqualTo(FileCategory.Image));
+        Assert.That(FileTypeClassifier.Classify("photo.png", [0xFF, 0xD8, 0xFF, 0xE0], _windows1252), Is.EqualTo(FileCategory.Image));
     }
 
     [Test]
     public void ClassifyRejectsAnUnrecognizedExtensionWithBinaryContent()
     {
-        Assert.That(FileTypeClassifier.Classify("data.xyz", [0x41, 0xFF, 0xFE, 0xFD]), Is.EqualTo(FileCategory.Other));
+        Assert.That(FileTypeClassifier.Classify("data.xyz", [0x41, 0xFF, 0x00, 0xFD], _windows1252), Is.EqualTo(FileCategory.Other));
     }
 
     [TestCase("meeting.ics")]
@@ -153,6 +312,12 @@ public class TestFileTypeClassifier
     [Test]
     public void ClassifyRejectsATextExtensionWithBinaryContent()
     {
-        Assert.That(FileTypeClassifier.Classify("notes.txt", [0x41, 0xFF, 0xFE, 0xFD]), Is.EqualTo(FileCategory.Other));
+        Assert.That(FileTypeClassifier.Classify("notes.txt", [0x41, 0xFF, 0x00, 0xFD], _windows1252), Is.EqualTo(FileCategory.Other));
+    }
+
+    [Test]
+    public void ClassifyAcceptsAnsiTextForATextExtension()
+    {
+        Assert.That(FileTypeClassifier.Classify("notes.txt", _windows1252.GetBytes("Äpfel, Öl – 5 €"), _windows1252), Is.EqualTo(FileCategory.Text));
     }
 }

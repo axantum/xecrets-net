@@ -31,12 +31,17 @@ namespace Xecrets.Core.Models;
 public enum FileCategory
 {
     /// <summary>
-    /// Anything that is not classified as one of the other categories.
+    /// No category, such as for data that is not kept in memory. Data is never classified as this.
     /// </summary>
-    Other = 0,
+    None = 0,
 
     /// <summary>
-    /// Text in any encoding that can be detected from its byte order mark, or UTF-8.
+    /// Anything that is not classified as one of the other categories.
+    /// </summary>
+    Other,
+
+    /// <summary>
+    /// Text in any encoding that can be detected from its byte order mark, by ANSI heuristics or UTF-8.
     /// </summary>
     Text,
 

@@ -25,6 +25,8 @@
 
 using System.Text;
 
+using Xecrets.Core.Implementation;
+
 namespace Xecrets.Core.Public;
 
 /// <summary>
@@ -263,7 +265,7 @@ public static class FileTypeClassifier
     /// </summary>
     /// <param name="fileName">The file name.</param>
     /// <returns>The content type, or <see cref="UnknownContentType"/> if the extension is not recognized.</returns>
-    public static string DetectContentType(string fileName)
+    public static string ContentTypeFromExtension(string fileName)
     {
         string extension = Path.GetExtension(fileName);
         return _contentTypes.GetValueOrDefault(extension, UnknownContentType);
@@ -277,7 +279,7 @@ public static class FileTypeClassifier
     /// <returns><see langword="true"/> if the extension is a recognized text extension.</returns>
     public static bool IsTextExtension(string fileName)
     {
-        string contentType = DetectContentType(fileName);
+        string contentType = ContentTypeFromExtension(fileName);
         return (contentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase) && !_applicationOwnedTextTypes.Contains(contentType))
             || _textualApplicationTypes.Contains(contentType);
     }
@@ -287,7 +289,7 @@ public static class FileTypeClassifier
     /// </summary>
     /// <param name="fileName">The file name.</param>
     /// <returns><see langword="true"/> if the extension is a recognized image extension.</returns>
-    public static bool IsImageExtension(string fileName) => DetectContentType(fileName).StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+    public static bool IsImageExtension(string fileName) => ContentTypeFromExtension(fileName).StartsWith("image/", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Classify a file by its name extension, verified by a sample of the start of its content. A file without an
@@ -295,13 +297,14 @@ public static class FileTypeClassifier
     /// </summary>
     /// <param name="fileName">The file name.</param>
     /// <param name="sample">The start of the content.</param>
+    /// <param name="ansiEncoding">The encoding of text without a byte order mark that is not UTF-8.</param>
     /// <returns>The category, or <see cref="FileCategory.Other"/> if the sample contradicts the extension.</returns>
-    public static FileCategory Classify(string fileName, ReadOnlySpan<byte> sample)
+    internal static FileCategory Classify(string fileName, ReadOnlySpan<byte> sample, Encoding ansiEncoding)
     {
         string extension = Path.GetExtension(fileName);
         if (!_contentTypes.ContainsKey(extension) || IsTextExtension(fileName))
         {
-            return LooksLikeText(sample) ? FileCategory.Text : FileCategory.Other;
+            return DetectTextEncoding(sample, ansiEncoding) != null ? FileCategory.Text : FileCategory.Other;
         }
         if (IsImageExtension(fileName))
         {
@@ -315,35 +318,142 @@ public static class FileTypeClassifier
     }
 
     /// <summary>
-    /// Check if a sample can be decoded as text without errors, in the encoding indicated by any byte order mark, or
-    /// otherwise as UTF-8. An incomplete character at the end of the sample is not an error.
+    /// Detect the encoding of text from a sample, which tells the encoding of all of the text. With a byte order mark,
+    /// it is the encoding of the mark if the sample decodes in it. Without one, a NUL byte tells binary data. Otherwise
+    /// it is UTF-8 if the sample decodes as UTF-8, and otherwise the ANSI encoding, if the sample decodes in it without
+    /// C1 control characters, which are what bytes that an ANSI encoding does not define decode as. An incomplete
+    /// character at the end is not an error, so that a sample may end anywhere.
     /// </summary>
-    /// <param name="sample">The start of the content.</param>
-    /// <returns><see langword="true"/> if the sample decodes without errors.</returns>
-    public static bool LooksLikeText(ReadOnlySpan<byte> sample)
+    /// <param name="sample">The start of the text.</param>
+    /// <param name="ansiEncoding">The encoding of text without a byte order mark that is not UTF-8.</param>
+    /// <returns>The encoding, whose preamble is the byte order mark if there is one, or null if the sample is not
+    /// text.</returns>
+    internal static Encoding? DetectTextEncoding(ReadOnlySpan<byte> sample, Encoding ansiEncoding)
     {
-        Encoding encoding = Encoding.GetEncoding(DetectEncoding(sample).CodePage, EncoderFallback.ReplacementFallback, DecoderFallback.ExceptionFallback);
-        try
+        Encoding? byteOrderMarkEncoding = DetectByteOrderMark(sample);
+        if (byteOrderMarkEncoding != null)
         {
-            _ = encoding.GetDecoder().GetCharCount(sample, flush: false);
+            return DecodeStrictly(sample[byteOrderMarkEncoding.Preamble.Length..], byteOrderMarkEncoding) != null ? byteOrderMarkEncoding : null;
         }
-        catch (DecoderFallbackException)
+
+        if (sample.Contains((byte)0))
         {
-            return false;
+            return null;
         }
-        return true;
+
+        return ansiEncoding.IsSingleByte ? DetectUtf8OrSingleByteAnsi(sample, ansiEncoding) : DetectUtf8OrDoubleByteAnsi(sample, ansiEncoding);
     }
 
     /// <summary>
-    /// Detect the text encoding from a byte order mark, defaulting to UTF-8 without one.
+    /// Detect UTF-8 or a single-byte ANSI encoding for text without a byte order mark. UTF-8 is decoded with bytes
+    /// that are not valid UTF-8 in the ANSI encoding, so that UTF-8 text with parts in the ANSI encoding, wherever in
+    /// the text they are, is decoded correctly.
     /// </summary>
-    /// <param name="bytes">The start of the content.</param>
-    /// <returns>The detected encoding. Its preamble is the byte order mark, if any.</returns>
-    private static Encoding DetectEncoding(ReadOnlySpan<byte> bytes)
+    /// <param name="sample">The start of the text.</param>
+    /// <param name="ansiEncoding">The single-byte ANSI encoding.</param>
+    /// <returns>The ANSI encoding if the sample is all in it, otherwise UTF-8, or null if the sample is not
+    /// text.</returns>
+    private static Encoding? DetectUtf8OrSingleByteAnsi(ReadOnlySpan<byte> sample, Encoding ansiEncoding)
+    {
+        Encoding utf8 = Utf8WithAnsiFallback(ansiEncoding);
+        if (DecodeStrictly(sample, utf8) != null)
+        {
+            return utf8;
+        }
+
+        if (Decode(sample, utf8).AsSpan().ContainsAnyInRange('\u0080', '\u009F'))
+        {
+            return null;
+        }
+
+        // Each byte that is not part of a valid multi-byte UTF-8 sequence is one character, so fewer characters than
+        // bytes tells that there is UTF-8 in the sample. The count is flushed, so that bytes at the end that could start
+        // a UTF-8 sequence are counted as characters in the ANSI encoding.
+        return utf8.GetCharCount(sample) < sample.Length ? utf8 : ansiEncoding;
+    }
+
+    /// <summary>
+    /// Detect UTF-8 or a double-byte ANSI encoding for text without a byte order mark. The bytes of a character in a
+    /// double-byte encoding are not all invalid UTF-8, so text in both cannot be decoded.
+    /// </summary>
+    /// <param name="sample">The start of the text.</param>
+    /// <param name="ansiEncoding">The double-byte ANSI encoding.</param>
+    /// <returns>UTF-8 if the sample is valid UTF-8, otherwise the ANSI encoding, or null if the sample is not
+    /// text.</returns>
+    private static Encoding? DetectUtf8OrDoubleByteAnsi(ReadOnlySpan<byte> sample, Encoding ansiEncoding)
+    {
+        UTF8Encoding utf8 = new(encoderShouldEmitUTF8Identifier: false);
+        if (DecodeStrictly(sample, utf8) != null)
+        {
+            return utf8;
+        }
+
+        char[]? chars = DecodeStrictly(sample, ansiEncoding);
+
+        return chars != null && !chars.AsSpan().ContainsAnyInRange('\u0080', '\u009F') ? ansiEncoding : null;
+    }
+
+    /// <summary>
+    /// Get UTF-8 that decodes bytes that are not valid UTF-8 in a single-byte ANSI encoding.
+    /// </summary>
+    /// <param name="ansiEncoding">The single-byte ANSI encoding.</param>
+    /// <returns>The encoding, without a preamble.</returns>
+    private static Encoding Utf8WithAnsiFallback(Encoding ansiEncoding)
+    {
+        Encoding utf8 = (Encoding)new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).Clone();
+        utf8.DecoderFallback = new AnsiDecoderFallback(ansiEncoding);
+
+        return utf8;
+    }
+
+    /// <summary>
+    /// Detect a Unicode byte order mark.
+    /// </summary>
+    /// <param name="bytes">The text, or the start of it.</param>
+    /// <returns>The encoding of the byte order mark, whose preamble is the mark, or null if there is none.</returns>
+    private static Encoding? DetectByteOrderMark(ReadOnlySpan<byte> bytes)
     {
         using StreamReader reader = new(new MemoryStream(bytes[..Math.Min(bytes.Length, 4)].ToArray()), new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
         _ = reader.Peek();
-        return reader.CurrentEncoding;
+
+        return reader.CurrentEncoding.Preamble.Length > 0 ? reader.CurrentEncoding : null;
+    }
+
+    /// <summary>
+    /// Decode bytes in an encoding, failing on bytes that are not valid in it. An incomplete character at the end is
+    /// not an error, and is left out.
+    /// </summary>
+    /// <param name="bytes">The bytes.</param>
+    /// <param name="encoding">The encoding.</param>
+    /// <returns>The characters, or null if the bytes are not valid in the encoding.</returns>
+    private static char[]? DecodeStrictly(ReadOnlySpan<byte> bytes, Encoding encoding)
+    {
+        Encoding strict = (Encoding)encoding.Clone();
+        strict.DecoderFallback = DecoderFallback.ExceptionFallback;
+        try
+        {
+            return Decode(bytes, strict);
+        }
+        catch (DecoderFallbackException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Decode bytes in an encoding, with its fallback for bytes that are not valid in it. An incomplete character at the
+    /// end is left out.
+    /// </summary>
+    /// <param name="bytes">The bytes.</param>
+    /// <param name="encoding">The encoding.</param>
+    /// <returns>The characters.</returns>
+    private static char[] Decode(ReadOnlySpan<byte> bytes, Encoding encoding)
+    {
+        Decoder decoder = encoding.GetDecoder();
+        char[] chars = new char[decoder.GetCharCount(bytes, flush: false)];
+        _ = decoder.GetChars(bytes, chars, flush: false);
+
+        return chars;
     }
 
     /// <summary>
@@ -351,7 +461,7 @@ public static class FileTypeClassifier
     /// </summary>
     /// <param name="sample">The start of the content.</param>
     /// <returns><see langword="true"/> if an image signature is found.</returns>
-    public static bool HasImageSignature(ReadOnlySpan<byte> sample)
+    internal static bool HasImageSignature(ReadOnlySpan<byte> sample)
     {
         return sample.StartsWith(PngSignature)
             || sample.StartsWith(JpegSignature)

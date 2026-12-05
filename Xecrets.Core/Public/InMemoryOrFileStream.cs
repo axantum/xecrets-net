@@ -1,4 +1,4 @@
-#region Coypright and GPL License
+﻿#region Coypright and GPL License
 
 /*
  * Xecrets.Net - Copyright © 2022-2026, Svante Seleborg, All Rights Reserved.
@@ -23,21 +23,28 @@
 
 #endregion Coypright and GPL License
 
+using System.Text;
+
 namespace Xecrets.Core.Public;
 
 /// <summary>
 /// A write-only stream that keeps the data in memory as long as it is classified as one of the requested categories
 /// and does not exceed the size limit for that category. Otherwise all data, including what is already buffered, goes
-/// to the file.
+/// to the file. The data is classified by its first bytes, and no more than these, or the size limit of the category it
+/// is kept in memory as, is ever buffered, however the data is written.
 /// </summary>
 /// <param name="originalFileName">The name of the file the data is from, used to classify it.</param>
 /// <param name="inMemory">The size limit for each category to keep in memory. <see cref="FileCategory.Other"/> accepts
 /// data of any category not otherwise requested.</param>
+/// <param name="ansiEncoding">The encoding of text without a byte order mark that is not UTF-8, used to classify the
+/// data.</param>
 /// <param name="openFile">Opens the file for writing. Called at most once, and only if the data goes to the
 /// file.</param>
-public sealed class InMemoryOrFileStream(string originalFileName, IReadOnlyDictionary<FileCategory, long> inMemory, Func<Stream> openFile) : Stream
+public sealed class InMemoryOrFileStream(string originalFileName, IReadOnlyDictionary<FileCategory, long> inMemory, Encoding ansiEncoding, Func<Stream> openFile) : Stream
 {
-    private const int SampleSize = 4096;
+    // The size of the start of the data that its category, and the encoding of text, are detected from. It is large
+    // enough to be representative of most data, and small enough to be quick to check.
+    private const int SampleSize = 64 * 1024;
 
     private readonly MemoryStream _bufferStream = new();
 
@@ -45,7 +52,9 @@ public sealed class InMemoryOrFileStream(string originalFileName, IReadOnlyDicti
 
     private bool _isClassified = inMemory.Count == 0;
 
-    private FileCategory? _requested;
+    // The requested category that the data is classified as, or Other for any category not otherwise requested, or None
+    // if neither is requested.
+    private FileCategory _requested;
 
     /// <inheritdoc/>
     public override bool CanRead => false;
@@ -70,13 +79,19 @@ public sealed class InMemoryOrFileStream(string originalFileName, IReadOnlyDicti
     /// The category the data is classified as, wherever it was written. It is <see cref="FileCategory.Other"/> when
     /// no categories are requested, since the data is then not classified. Final after <see cref="Commit"/>.
     /// </summary>
-    public FileCategory Category { get; private set; }
+    public FileCategory Category { get; private set; } = FileCategory.Other;
 
     /// <summary>
-    /// The requested category the data is kept in memory as, or null if it was written to the file. Set by <see
-    /// cref="Commit"/>.
+    /// The encoding that the data is decoded in, see <see cref="Extensions.DecodeText"/>, when the <see
+    /// cref="Category"/> is <see cref="FileCategory.Text"/>, and otherwise null. Final after <see cref="Commit"/>.
     /// </summary>
-    public FileCategory? InMemoryCategory { get; private set; }
+    public Encoding? TextEncoding { get; private set; }
+
+    /// <summary>
+    /// The requested category the data is kept in memory as, or <see cref="FileCategory.None"/> if it was written to the
+    /// file. Set by <see cref="Commit"/>.
+    /// </summary>
+    public FileCategory InMemoryCategory { get; private set; }
 
     /// <summary>
     /// The data kept in memory, as it was written. Empty if it was written to the file. Set by <see cref="Commit"/>,
@@ -86,17 +101,15 @@ public sealed class InMemoryOrFileStream(string originalFileName, IReadOnlyDicti
 
     /// <summary>
     /// Commit the data after all of it has been written successfully, classifying it if that has not already been done,
-    /// and writing it to the file if it is not to be kept in memory. The file is created even if there is no data. Text
-    /// kept in memory is verified to be text in full, and is otherwise not classified as text.
+    /// and writing it to the file if it is not to be kept in memory. The file is created even if there is no data.
     /// </summary>
     public void Commit()
     {
         Classify();
-        VerifyText();
 
-        if (_fileStream == null)
+        if (_fileStream == null && !IsKeptInMemory(_bufferStream.Length))
         {
-            StartFileWriteIfNotMemory();
+            StartFileWrite();
         }
         if (_fileStream != null)
         {
@@ -122,17 +135,27 @@ public sealed class InMemoryOrFileStream(string originalFileName, IReadOnlyDicti
             return;
         }
 
-        _bufferStream.Write(buffer);
-
-        if (_bufferStream.Length >= SampleSize)
+        if (!_isClassified)
         {
+            int sampled = Math.Min(buffer.Length, SampleSize - (int)_bufferStream.Length);
+            _bufferStream.Write(buffer[..sampled]);
+            buffer = buffer[sampled..];
+            if (_bufferStream.Length < SampleSize)
+            {
+                return;
+            }
+
             Classify();
         }
 
-        if (_isClassified)
+        if (IsKeptInMemory(_bufferStream.Length + buffer.Length))
         {
-            StartFileWriteIfNotMemory();
+            _bufferStream.Write(buffer);
+            return;
         }
+
+        StartFileWrite();
+        _fileStream!.Write(buffer);
     }
 
     /// <inheritdoc/>
@@ -189,37 +212,23 @@ public sealed class InMemoryOrFileStream(string originalFileName, IReadOnlyDicti
 
         _isClassified = true;
 
-        SetCategory(FileTypeClassifier.Classify(originalFileName, Buffer));
-    }
-
-    /// <summary>
-    /// The sample only tells how the data starts, so text that is all in memory is checked in full.
-    /// </summary>
-    private void VerifyText()
-    {
-        if (_fileStream != null || Category != FileCategory.Text || FileTypeClassifier.LooksLikeText(Buffer))
-        {
-            return;
-        }
-
-        SetCategory(FileCategory.Other);
+        SetCategory(FileTypeClassifier.Classify(originalFileName, Buffer, ansiEncoding));
     }
 
     private void SetCategory(FileCategory category)
     {
         Category = category;
+        TextEncoding = Category == FileCategory.Text ? FileTypeClassifier.DetectTextEncoding(Buffer, ansiEncoding) : null;
+
         _requested = inMemory.ContainsKey(category)
             ? category
-            : inMemory.ContainsKey(FileCategory.Other) ? FileCategory.Other : null;
+            : inMemory.ContainsKey(FileCategory.Other) ? FileCategory.Other : FileCategory.None;
     }
 
-    private void StartFileWriteIfNotMemory()
-    {
-        if (_requested != null && _bufferStream.Length <= inMemory[_requested.Value])
-        {
-            return;
-        }
+    private bool IsKeptInMemory(long length) => _requested != FileCategory.None && length <= inMemory[_requested];
 
+    private void StartFileWrite()
+    {
         _fileStream = openFile();
         _fileStream.Write(Buffer);
     }
